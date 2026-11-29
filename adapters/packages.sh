@@ -72,6 +72,29 @@ ows_download_https() {
         [ -s "$file" ] && [ "$(wc -c < "$file")" -le 25165824 ]
 }
 
+# Reserve memory for DNS and leave room for other users of /tmp. Recheck for each asset.
+ows_staging_limit() {
+    local free memory limit
+    free=$(df -Pk "$1" | awk 'END{print $4}') || return 1
+    memory=$(awk '$1=="MemAvailable:" {print $2; exit}' /proc/meminfo) || return 1
+    [ "${free:-0}" -gt 4096 ] && [ "${memory:-0}" -gt 32768 ] || return 1
+    limit=$((free - 4096))
+    if [ "$limit" -gt "$((memory - 32768))" ]; then limit=$((memory - 32768)); fi
+    if [ "$limit" -gt 24576 ]; then limit=24576; fi
+    printf '%s\n' "$((limit * 1024))"
+}
+
+ows_download_staged() (
+    local url=$1 file=$2 size=$3 limit
+    limit=$(ows_staging_limit "${file%/*}") && [ "$size" -le "$limit" ] ||
+        { echo 'Недостаточно свободной RAM или места в /tmp для загрузки пакета'; exit 1; }
+    if [ "$size" -gt 0 ]; then limit=$size; fi
+    ulimit -f "$(((limit + 511) / 512))" || exit 1
+    ows_download_https "$url" "$file" --max-filesize "$limit" || exit 1
+    size_read=$(wc -c < "$file") && [ "$size_read" -le "$limit" ] &&
+        { [ "$size" = 0 ] || [ "$size_read" = "$size" ]; }
+)
+
 ows_check_sha256() {
     case "$1" in ''|*[!0-9a-f]*) return 1 ;; esac
     [ "${#1}" = 64 ] && printf '%s  %s\n' "$1" "$2" | sha256sum -c -

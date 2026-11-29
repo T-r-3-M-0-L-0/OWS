@@ -6,7 +6,7 @@ ows_release_tag() {
 }
 
 ows_github_package() {
-    local repo=$1 tag=$2 meta=$3 dest=$4 asset name digest url
+    local repo=$1 tag=$2 meta=$3 dest=$4 asset name digest url size
     shift 4
     asset=$(jq -cer --args '
         .assets as $assets | first(
@@ -15,10 +15,11 @@ ows_github_package() {
         )
     ' "$@" < "$meta") || { printf 'В релизе %s нет совместимого пакета (%s)\n' "$tag" "$*"; return 1; }
     name=$(printf '%s' "$asset" | jq -er '.name | strings') || return 1
+    size=$(printf '%s' "$asset" | jq -er '.size | select(floor == .)') || return 1
     digest=$(printf '%s' "$asset" | jq -er '.digest | strings | select(startswith("sha256:")) | .[7:]') ||
         { printf 'Для пакета %s нет опубликованной SHA-256\n' "$name"; return 1; }
     url="https://github.com/$repo/releases/download/$tag/$name"
-    ows_download_https "$url" "$dest" && ows_check_sha256 "$digest" "$dest" ||
+    ows_download_staged "$url" "$dest" "$size" && ows_check_sha256 "$digest" "$dest" ||
         { printf 'Не удалось скачать или проверить пакет %s\n' "$name"; return 1; }
 }
 
@@ -30,7 +31,7 @@ ows_download_github_packages() {
         tg-ws-proxy) repo=spatiumstas/tg-ws-proxy-go; endpoint=tags/0.14 ;;
         *) return 1 ;;
     esac
-    ows_download_https "https://api.github.com/repos/$repo/releases/$endpoint" "$work/release.json" ||
+    ows_download_staged "https://api.github.com/repos/$repo/releases/$endpoint" "$work/release.json" 0 ||
         { printf 'Не удалось получить описание релиза %s\n' "$repo"; return 1; }
     tag=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name | strings' "$work/release.json") &&
         ows_release_tag "$tag" && [ "$tag" = "${endpoint#tags/}" ] ||
@@ -61,14 +62,15 @@ ows_download_github_packages() {
 
 ows_download_stgws_package() {
     # This is the small OpenWrt package selected by the author's install-tgws.sh.
-    local ref=fabdd79161d64ea56fc7db4f1547cc88a83cee5b name digest
+    local ref=fabdd79161d64ea56fc7db4f1547cc88a83cee5b name digest size
     name="tgws-0.3.1-1_$arch.$format"
     ows_download_https "https://gitlab.com/api/v4/projects/xyzmean%2Fbrb/repository/files/dist%2F$name?ref=$ref" \
         "$work/headers" --head ||
         { printf 'Для sTGWS не удалось получить метаданные пакета %s\n' "$name"; return 1; }
     digest=$(tr -d '\r' < "$work/headers" | awk 'tolower($1)=="x-gitlab-content-sha256:" {digest=$2} END {print digest}')
     [ -n "$digest" ] || { echo 'GitLab не опубликовал SHA-256 пакета sTGWS'; return 1; }
-    ows_download_https "https://gitlab.com/xyzmean/brb/-/raw/$ref/dist/$name" "$work/core.$format" &&
+    size=$(tr -d '\r' < "$work/headers" | awk 'tolower($1)=="x-gitlab-size:" && $2~/^[0-9]+$/ {size=$2} END {print size}')
+    ows_download_staged "https://gitlab.com/xyzmean/brb/-/raw/$ref/dist/$name" "$work/core.$format" "${size:-0}" &&
         ows_check_sha256 "$digest" "$work/core.$format" ||
         { printf 'Не удалось скачать или проверить пакет %s\n' "$name"; return 1; }
 }
@@ -92,10 +94,7 @@ ows_install_release() (
     [ ! -r /etc/openwrt_release ] || . /etc/openwrt_release
     arch=${DISTRIB_ARCH:-}
     case "$arch" in ''|*[!A-Za-z0-9_-]*) echo 'Не удалось определить архитектуру OpenWrt'; exit 1 ;; esac
-    free=$(df -Pk "$RUN" | awk 'END{print $4}')
-    memory=$(awk '$1=="MemAvailable:" {print $2}' /proc/meminfo)
-    [ "${free:-0}" -ge 32768 ] && [ "${memory:-0}" -ge 65536 ] ||
-        { echo 'Для загрузки пакетов требуется 32 МиБ в /tmp и 64 МиБ доступной RAM'; exit 1; }
+    ows_staging_limit "$RUN" >/dev/null || { echo 'Для подготовки пакетов нужен запас RAM и свободное место в /tmp'; exit 1; }
     ows_ensure_tools curl jq timeout sha256sum || exit 1
     work=$(mktemp -d "$RUN/.module-install.XXXXXX") || exit 1
     trap 'rm -rf "$work"' EXIT
@@ -110,6 +109,7 @@ ows_install_release() (
     else
         ows_download_github_packages "$module" || exit 1
     fi
+    rm -f "$work/headers" "$work/release.json" || exit 1
     set -- "$work/core.$format"
     if [ "$module" = netshift ]; then
         set -- "$@" "$work/luci.$format"

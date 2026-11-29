@@ -26,8 +26,11 @@ upgrade_ready() {
     [ ! -d /etc/ows/adblock-live/pending ] || fail 'Resolve pending adblock recovery before upgrading'
     [ ! -f /etc/ows/adblock-fast.pending ] || fail 'Resolve pending AdBlock Fast recovery before upgrading'
     [ ! -e /etc/ows/doh-live/takeover.pending ] && [ ! -d /etc/ows/doh-live/switch.pending ] &&
-        [ ! -d /etc/ows/doh-live/initialize.pending ] && [ ! -d /etc/ows/steer-live/setup.pending ] ||
+        [ ! -d /etc/ows/doh-live/initialize.pending ] ||
         fail 'Resolve pending DoH recovery before upgrading'
+    for pending in setup update editor takeover; do
+        [ ! -e "/etc/ows/steer-live/$pending.pending" ] || fail 'Resolve pending steer recovery before upgrading'
+    done
 }
 
 file_list() {
@@ -163,6 +166,50 @@ prune_zapret2_reference_files() {
     done
 }
 
+flash_entry_kib() {
+    local bytes
+    bytes=$(wc -c < "$1") || return 1
+    printf '%s\n' "$(((bytes + 4095) / 4096 * 4 + 4))"
+}
+
+flash_preflight() {
+    local source path mode next legacy space incoming=0 old=0
+    while read -r source path mode; do
+        case "$mode" in
+            keep) if [ -e "$path" ] || [ -L "$path" ]; then continue; fi ;;
+            archive)
+                next=$(zapret2_reference_files | while IFS= read -r asset; do
+                    flash_entry_kib "$asset" || exit 1
+                done | awk '{total+=$1} END{print total+16}') || return 1
+                incoming=$((incoming + next))
+                ;;
+        esac
+        if [ "$mode" != archive ]; then
+            next=$(flash_entry_kib "$SRC/$source") || return 1
+            incoming=$((incoming + next))
+        fi
+        if [ "$upgrade" = 1 ] && [ -f "$path" ]; then
+            next=$(flash_entry_kib "$path") || return 1
+            old=$((old + next))
+        fi
+    done <<EOF
+$files
+EOF
+    if [ "$upgrade" = 1 ]; then
+        legacy=$(zapret2_reference_files | while IFS= read -r source; do
+            name=$(zapret2_reference_legacy_name "${source#"$SRC"/modules/zapret2/}") || exit 1
+            target=/usr/lib/ows/$name
+            if [ -f "$target" ] && [ ! -L "$target" ]; then flash_entry_kib "$target" || exit 1; fi
+        done | awk '{total+=$1} END{print total+0}') || return 1
+        old=$((old + legacy))
+    fi
+    # The loose backup and its compressed archive can coexist until finalization.
+    local peak=$((incoming + 2 * old + 512))
+    space=$(df -Pk /root /etc /usr | awk 'NR>1 && $4~/^[0-9]+$/ {if (!found || $4<min) min=$4; found=1} END{if (found) print min; else exit 1}') ||
+        fail 'Could not determine free flash space'
+    [ "$space" -ge "$peak" ] || fail "OWS needs an estimated ${peak} KiB of free flash during installation (${space} KiB available)"
+}
+
 [ "$(id -u)" = 0 ] || fail 'Install as root'
 [ -x /etc/rc.common ] || fail 'OpenWrt init system is required'
 [ -s "$SRC/adapters/packages.sh" ] || fail 'Missing adapters/packages.sh'
@@ -210,6 +257,7 @@ $files
 EOF
 [ ! -L /etc/ows ] && [ ! -L /usr/lib/ows ] || fail 'OWS directories must not be symlinks'
 upgrade_ready
+flash_preflight || fail 'Could not estimate OWS flash usage'
 if [ "$check" = 1 ]; then
     missing=$(ows_missing_packages $required_tools) || exit 1
     if [ -n "$missing" ]; then
@@ -228,6 +276,7 @@ exec 8>/tmp/ows/submit.lock
 flock -n 8 || fail 'OWS is receiving a job'
 upgrade_ready
 ows_ensure_tools $required_tools 7>&- 8>&- || exit 1
+flash_preflight || fail 'Could not estimate OWS flash usage'
 
 backup=$(mktemp -d /root/ows-upgrade.XXXXXX)
 touched=$backup/changed

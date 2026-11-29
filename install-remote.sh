@@ -3,7 +3,7 @@ set -eu
 umask 077
 
 usage() {
-    printf '%s\n' 'Usage: sh install-remote.sh [--check] [--upgrade] [--luci]'
+    printf '%s\n' 'Usage: sh install-remote.sh [--ref COMMIT_OR_TAG] [--check] [--upgrade] [--luci]'
 }
 
 fail() {
@@ -13,16 +13,31 @@ fail() {
 
 upgrade=0
 luci=0
-for arg in "$@"; do
-    case "$arg" in
-        --check) ;;
+check=0
+ref=refs/heads/main
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --check) check=1 ;;
         --upgrade) upgrade=1 ;;
         --luci) luci=1 ;;
+        --ref)
+            shift
+            case "${1:-}" in ''|.*|-*|*..*|*[!A-Za-z0-9._-]*) fail 'Use a full commit SHA or a tag name' ;; esac
+            [ "${#1}" -le 80 ] || fail 'Git ref is too long'
+            case "$1" in
+                *[!a-fA-F0-9]*) ref=refs/tags/$1 ;;
+                *) if [ "${#1}" = 40 ]; then ref=$(printf '%s' "$1" | tr A-F a-f); else ref=refs/tags/$1; fi ;;
+            esac
+            ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
+    shift
 done
-if [ "$upgrade" = 0 ] && [ "$luci" = 0 ]; then set -- --luci "$@"; fi
+set --
+if [ "$check" = 1 ]; then set -- "$@" --check; fi
+if [ "$upgrade" = 1 ]; then set -- "$@" --upgrade; fi
+if [ "$luci" = 1 ] || [ "$upgrade" = 0 ]; then set -- "$@" --luci; fi
 
 [ "$(id -u)" = 0 ] || fail 'Install as root'
 [ -x /etc/rc.common ] || fail 'OpenWrt init system is required'
@@ -33,11 +48,12 @@ trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 
 archive="$work/ows.tar.gz"
-url='https://codeload.github.com/T-r-3-M-0-L-0/OWS/tar.gz/refs/heads/main'
+url="https://codeload.github.com/T-r-3-M-0-L-0/OWS/tar.gz/$ref"
 
 download_archive() {
     rm -f -- "$archive" || return 1
-    "$@" && [ -s "$archive" ] && tar -tzf "$archive" > "$work/members"
+    (ulimit -f 16384 && "$@") && [ -s "$archive" ] &&
+        [ "$(wc -c < "$archive")" -le 16777216 ] && tar -tzf "$archive" > "$work/members"
 }
 
 command -v wget >/dev/null || command -v curl >/dev/null || fail 'Missing dependency: wget or curl'

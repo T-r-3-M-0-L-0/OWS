@@ -31,11 +31,11 @@ zapret2_reference_download() {
             ;;
     esac
     if [ "$scope" = all ]; then
-        ows_download_https "$url$core" "$dest/core.$format" &&
+        ows_download_staged "$url$core" "$dest/core.$format" 0 &&
             ows_check_sha256 "$core_sha" "$dest/core.$format" ||
             { printf 'Не удалось скачать или проверить %s\n' "$core"; return 1; }
     fi
-    ows_download_https "$url$luci" "$dest/luci.$format" &&
+    ows_download_staged "$url$luci" "$dest/luci.$format" 0 &&
         ows_check_sha256 "$luci_sha" "$dest/luci.$format" ||
         { printf 'Не удалось скачать или проверить %s\n' "$luci"; return 1; }
 }

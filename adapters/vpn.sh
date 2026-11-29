@@ -42,14 +42,14 @@ ows_vpn_fetch_https() {
 # The driver callback applies a candidate and verifies the running service.
 # A failed recovery leaves the journal in place and stops the shared worker.
 ows_vpn_commit_file() {
-    local current=$1 candidate=$2 pending=$3 previous=$4 verify=$5
+    local current=$1 candidate=$2 pending=$3 previous=$4 verify=$5 restore=${6:-$5}
     [ ! -e "$pending" ] || return 3
     cp "$current" "$pending.new" && mv -f "$pending.new" "$pending" || return 1
     if "$verify" "$candidate"; then
         mv -f "$pending" "$previous" || return 3
         return 0
     fi
-    if "$verify" "$pending" && rm -f "$pending"; then
+    if "$restore" "$pending" && rm -f "$pending"; then
         echo 'Применение не прошло проверку. Предыдущая конфигурация восстановлена.'
         return 1
     fi

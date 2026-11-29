@@ -2,6 +2,7 @@
 
 job_resources() {
     case "$1:$2" in
+        zapret-module:*:download|zapret-module:*:install|zapret-module:*:install-latest) echo packages dns firewall telegram ;;
         dns:check|dns:check:*|doh:check|steer:list-preview:small:*) echo dns ;;
         netshift:diag) echo firewall ;;
         tg-ws-proxy:check|tg-ws-proxy:start|tg-ws-proxy:stop|tg-ws-proxy:restart) echo telegram ;;
@@ -56,8 +57,9 @@ lock_job_resources() {
     shift
     for resource in "$@"; do
         wait_resource=$resource
-        # Always acquire DNS, firewall and Telegram in that order.
+        # Always acquire packages, DNS, firewall and Telegram in that order.
         case "$resource" in
+            packages) exec 5>"$RUN/resource-packages.lock"; flock "$mode" 5 || return 1 ;;
             dns) exec 3>"$RUN/resource-dns.lock"; flock "$mode" 3 || return 1 ;;
             firewall) exec 7>"$RUN/resource-firewall.lock"; flock "$mode" 7 || return 1 ;;
             telegram) exec 8>"$RUN/resource-telegram.lock"; flock "$mode" 8 || return 1 ;;
@@ -92,7 +94,9 @@ job_wait() {
 
 guard_queued_job() {
     local id=$1 status=$2 kind=$3 action=$4 resources wait_resource
-    resources=$(job_resources "$kind" "$action") || return 1
+    # Keep downloads from overlapping heavy jobs while allowing DoH to use DNS and firewall.
+    if [ "${5:-}" = download ]; then resources='packages telegram'
+    else resources=$(job_resources "$kind" "$action") || return 1; fi
     if ! lock_job_resources -n $resources; then
         job_wait "$id" "$status" "$wait_resource" || return 1
         return 75

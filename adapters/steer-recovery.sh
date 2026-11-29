@@ -15,9 +15,24 @@ steer_direct_active() { [ -d "$OWS_STEER_LIVE/direct" ]; }
 steer_direct_allowed() { [ -f "$OWS_STEER_LIVE/direct-allowed" ]; }
 steer_alternate_spec() { [ -e "${OWS_STEER_SPEC%.json}.yaml" ] || [ -L "${OWS_STEER_SPEC%.json}.yaml" ]; }
 
-steer_runtime_healthy() {
-    timeout 4 steer ctl status 2>/dev/null | jq -e '
-        .code==0 and (.stdout|fromjson|.outputs|any(.[]; .up==true and .kind!="direct"))' >/dev/null
+steer_runtime_health() {
+    local used runtime
+    used=$(jq -ce '
+        (.outputs // {}) as $outputs |
+        [.rules[]? | select(.enabled != false and .out != "direct") | .out] | unique |
+        select(all(.[]; type == "string" and ($outputs[.] | type == "object"))) |
+        map(select($outputs[.].kind != "direct"))
+    ' "$OWS_STEER_SPEC") || return 1
+    if [ "$used" = '[]' ]; then echo no_routes; return 0; fi
+    if ! runtime=$(timeout 4 steer ctl status 2>/dev/null); then echo down; return 0; fi
+    printf '%s\n' "$runtime" | jq -er --argjson used "$used" '
+        if .code != 0 then "down"
+        else (.stdout | fromjson | .outputs | objects) as $outputs |
+            ($used | map(select($outputs[.].up == true))) as $up |
+            if ($up | length) == ($used | length) then "up"
+            elif ($up | length) > 0 then "partial"
+            else "down" end
+        end'
 }
 
 steer_default_route() {
@@ -70,14 +85,18 @@ steer_finish_direct() {
 }
 
 steer_try_restore() {
-    local attempt
+    local attempt health
     steer_restore_direct_manifest || return 1
     if timeout -k 3 25 "$OWS_STEER_INIT" restart 9>&-; then
         for attempt in 1 2 3; do
-            if steer_runtime_healthy && nft list tables | grep -Fxq 'table inet steer' &&
+            health=$(steer_runtime_health) || health=unknown
+            if { [ "$health" = up ] || [ "$health" = partial ]; } && nft list tables | grep -Fxq 'table inet steer' &&
                 timeout 4 nslookup -type=A example.org 127.0.0.1 2>/dev/null | grep -q '^Name:'; then
-                steer_finish_direct
-                return $?
+                steer_finish_direct || return 1
+                if [ "$health" = partial ]; then
+                    echo 'Маршрутизация steer восстановлена. Часть используемых выходов ещё недоступна.'
+                fi
+                return 0
             fi
             sleep 1
         done
@@ -123,7 +142,7 @@ steer_set_direct() {
 }
 
 steer_recovery_watch() (
-    local fails now retry
+    local fails now retry health
     steer_recovery_owned && steer_direct_allowed || exit 0
     if steer_direct_active; then
         now=$(date +%s)
@@ -142,7 +161,16 @@ steer_recovery_watch() (
         fi
         exit 1
     fi
-    if steer_runtime_healthy; then rm -f "$RUN/steer-watch-fails"; exit $?; fi
+    health=$(steer_runtime_health) || health=unknown
+    if [ "$health" != down ]; then
+        rm -f "$RUN/steer-watch-fails" || exit 1
+        case "$health" in
+            up|no_routes) exit 0 ;;
+            partial) echo 'Часть используемых выходов steer недоступна. Рабочие маршруты сохранены.' ;;
+            *) echo 'Не удалось прочитать состояние используемых выходов steer.' ;;
+        esac
+        exit 1
+    fi
     fails=$(cat "$RUN/steer-watch-fails" 2>/dev/null || echo 0)
     if [ "$fails" != 1 ]; then printf '%s\n' 1 > "$RUN/steer-watch-fails"; exit $?; fi
     if steer_enter_direct; then

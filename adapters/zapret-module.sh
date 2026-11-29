@@ -54,6 +54,29 @@ zapret_module_native_view() {
     esac
 }
 
+zapret2_module_overlay_ready() {
+    local dir=${1:-/www/luci-static/resources/view/zapret2} asset
+    for asset in main.js lists.js app.js service.js loader.js version.json; do
+        [ -s "$dir/$asset" ] || return 1
+    done
+    grep -Fq '.ows.' "$dir/version.json"
+}
+
+zapret2_module_loader_present() { [ -s /www/luci-static/resources/view/zapret2/loader.js ]; }
+
+zapret_module_complete() {
+    [ -x "/etc/init.d/$1" ] && zapret_module_native_view "$1" >/dev/null || return 1
+    [ "$1" != zapret2 ] || { [ ! -e "$STATE/zapret2-install.pending" ] && zapret2_module_overlay_ready; }
+}
+
+zapret_module_prepared() {
+    local dir=$RUN/packages/$1 format=$2 scope=$3
+    [ -s "$dir/version" ] && [ -s "$dir/SHA256SUMS" ] && [ -s "$dir/luci.$format" ] || return 1
+    [ "$scope" != all ] || [ -s "$dir/core.$format" ] || return 1
+    [ "$1" != zapret2 ] || [ "$(cat "$dir/version")" = "$OWS_ZAPRET2_VERSION" ] || return 1
+    (cd "$dir" && sha256sum -c SHA256SUMS >/dev/null 2>&1)
+}
+
 zapret_module_info() (
     . /usr/share/libubox/jshn.sh
     . "${LIB:-/usr/lib/ows}/zapret2-reference.sh"
@@ -77,6 +100,9 @@ zapret_module_info() (
         json_add_string reference_arch "$OWS_ZAPRET2_ARCH"
         if [ -x "$init" ] && [ "$version" != "$OWS_ZAPRET2_VERSION" ]; then
             json_add_boolean reference_mismatch 1
+        fi
+        if [ -x "$init" ] && [ "$version" = "$OWS_ZAPRET2_VERSION" ] && ! zapret_module_complete "$id"; then
+            json_add_boolean repair_needed 1
         fi
     fi
     [ ! -x "$init" ] || json_add_boolean installed 1
@@ -104,50 +130,61 @@ zapret_module_fetch() {
         https://github.com/remittor/zapret-openwrt/releases/download/*) ;;
         *) return 1 ;;
     esac
-    ows_download_https "$1" "$2"
+    ows_download_staged "$1" "$2" "${3:-0}"
 }
 
 zapret_module_asset() {
-    local meta=$1 name=$2 dest=$3 asset url digest
+    local meta=$1 name=$2 dest=$3 asset url digest size
     asset=$(jq -cer --arg name "$name" '
         [.assets[]|select(.name==$name and .size>0 and .size<=25165824)] |
         if length==1 then .[0] else empty end
     ' "$meta") || { echo "В релизе нет файла $name"; return 1; }
     url=$(printf '%s' "$asset" | jq -er '.browser_download_url | strings') || return 1
+    size=$(printf '%s' "$asset" | jq -er '.size | select(floor == .)') || return 1
     digest=$(printf '%s' "$asset" | jq -er '
         .digest | strings | select(length == 71 and startswith("sha256:")) | .[7:] |
         select((explode - ("0123456789abcdef" | explode)) == [])
     ') ||
         { echo 'В публикации пакета отсутствует SHA-256'; return 1; }
-    zapret_module_fetch "$url" "$dest" || { echo "Не удалось скачать $name"; return 1; }
+    zapret_module_fetch "$url" "$dest" "$size" || { echo "Не удалось скачать $name"; return 1; }
     printf '%s  %s\n' "$digest" "$dest" | sha256sum -c -
 }
 
 zapret_module_archive_file() {
-    local archive=$1 pattern=$2 file=$3 matches entry
+    local archive=$1 pattern=$2 file=$3 matches entry limit
     matches=$(unzip -l "$archive" | awk -v re="$pattern" '$1~/^[0-9]+$/ && $4 ~ re {print $1, $4}')
     [ "$(printf '%s\n' "$matches" | grep -c .)" = 1 ] || return 1
     set -- $matches
     [ "$#" = 2 ] && [ "$1" -gt 0 ] && [ "$1" -le 16777216 ] || return 1
+    limit=$(ows_staging_limit "${file%/*}") && [ "$1" -le "$limit" ] ||
+        { echo 'Недостаточно свободной RAM или места в /tmp для распаковки пакета'; return 1; }
     entry=$2
     case "$entry" in ''|-*|*[!A-Za-z0-9_./+-]*) return 1 ;; esac
-    unzip -p "$archive" "$entry" > "$file" && [ "$(wc -c < "$file")" = "$1" ]
+    (ulimit -f "$((($1 + 511) / 512))" && unzip -p "$archive" "$entry" > "$file") &&
+        [ "$(wc -c < "$file")" = "$1" ]
+}
+
+zapret_module_download_tools() {
+    printf '%s\n' curl jq timeout sha256sum
+    if [ "$1" = zapret ]; then printf '%s\n' unzip; fi
 }
 
 zapret_module_download() (
     umask 077
     id=$1
     scope=${2:-all}
+    tool_mode=${3:-}
     format=$(zapret_module_manager) && arch=$(zapret_module_arch) && repo=$(zapret_module_repo "$id") ||
         { echo 'Не удалось определить формат пакета или архитектуру OpenWrt'; exit 1; }
     . "$LIB/packages.sh"
-    set -- curl jq timeout sha256sum
-    [ "$id" != zapret ] || set -- "$@" unzip
-    ows_ensure_tools "$@" || exit 1
-    free=$(df -Pk "$RUN" | awk 'END{print $4}')
-    mem=$(awk '$1=="MemAvailable:" {print $2}' /proc/meminfo)
-    [ "${free:-0}" -ge 32768 ] && [ "${mem:-0}" -ge 65536 ] ||
-        { echo 'Для скачивания требуется 32 МиБ в /tmp и 64 МиБ доступной RAM'; exit 1; }
+    set -- $(zapret_module_download_tools "$id")
+    if [ "$tool_mode" = prepared ]; then
+        missing=$(ows_missing_packages "$@") && [ -z "$missing" ] ||
+            { echo 'Изменился набор утилит для скачивания пакетов'; exit 1; }
+    else
+        ows_ensure_tools "$@" || exit 1
+    fi
+    ows_staging_limit "$RUN" >/dev/null || { echo 'Для подготовки пакетов нужен запас RAM и свободное место в /tmp'; exit 1; }
     mkdir -p "$RUN/packages"
     work=$(mktemp -d "$RUN/packages/.release.XXXXXX") || exit 1
     trap 'rm -rf "$work"' EXIT
@@ -204,6 +241,7 @@ zapret_module_install() (
     format=$(zapret_module_manager) || exit 1
     prepared=$RUN/packages/$id
     fresh=0
+    journal=$STATE/zapret2-install.pending
     set -- "$prepared/luci.$format"
     if [ "$id" = zapret2 ]; then
         . "$LIB/zapret2-reference.sh"
@@ -211,37 +249,79 @@ zapret_module_install() (
             echo 'Установленный движок из другой сборки. Для штатного интерфейса нужен совместимый комплект Routerich.'
             exit 1
         fi
+        lock_zapret2 || { echo 'Дождитесь завершения проверки Zapret2'; exit 1; }
+    fi
+    if zapret_module_complete "$id"; then
+        echo 'Движок и штатный интерфейс LuCI уже установлены.'
+        exit 0
     fi
     if [ -x "$init" ]; then
-        if zapret_module_native_view "$id" >/dev/null; then
-            echo 'Движок и штатный интерфейс LuCI уже установлены.'
-            exit 0
+        if [ "$id" = zapret2 ] && zapret2_module_loader_present; then
+            set --
         fi
     else
         zapret_module_check_other "$id" || exit 1
         set -- "$prepared/core.$format" "$@"
         if [ "$id" = zapret2 ] && [ ! -e /etc/config/zapret2 ] && [ ! -L /etc/config/zapret2 ]; then fresh=1; fi
     fi
-    if [ "$id" = zapret2 ]; then
-        [ -r "$prepared/version" ] && [ "$(cat "$prepared/version")" = "$OWS_ZAPRET2_VERSION" ] ||
-            { echo 'Скачайте комплект Routerich для OWS'; exit 1; }
+    if [ "$#" -gt 0 ]; then
+        if [ "$id" = zapret2 ]; then
+            [ -r "$prepared/version" ] && [ "$(cat "$prepared/version")" = "$OWS_ZAPRET2_VERSION" ] ||
+                { echo 'Скачайте комплект Routerich для OWS'; exit 1; }
+        fi
+        for package do
+            [ -s "$package" ] || { echo 'Сначала скачайте пакеты'; exit 1; }
+        done
+        (cd "$prepared" && sha256sum -c SHA256SUMS) || { echo 'Проверка скачанных пакетов не прошла'; exit 1; }
     fi
-    for package do
-        [ -s "$package" ] || { echo 'Сначала скачайте пакеты'; exit 1; }
-    done
-    (cd "$prepared" && sha256sum -c SHA256SUMS) || { echo 'Проверка скачанных пакетов не прошла'; exit 1; }
-    . "$LIB/packages.sh"
-    ows_install_local_packages "$format" "$@" || exit 1
+    [ "$id" != zapret2 ] || { [ -d "$journal" ] || mkdir "$journal"; } || exit 1
+    if [ "$#" -gt 0 ]; then
+        . "$LIB/packages.sh"
+        ows_install_local_packages "$format" "$@" || exit 1
+    fi
     [ -x "$init" ] || { echo 'Пакеты установлены, init-служба не найдена'; exit 1; }
     if [ "$id" = zapret2 ]; then
-        if [ "$fresh" = 1 ]; then
-            zapret2_reference_defaults || { echo 'Не удалось подготовить чистую конфигурацию пресетов'; exit 1; }
+        if [ ! -f "$journal/resources-done" ]; then
+            mode=merge
+            config_sum=$(sha256sum /etc/config/zapret2) || exit 1
+            if [ "$fresh" = 1 ]; then
+                printf '%s\n' "$config_sum" > "$journal/fresh-config.new" &&
+                    mv "$journal/fresh-config.new" "$journal/fresh-config" || exit 1
+            fi
+            if [ "$(cat "$journal/fresh-config" 2>/dev/null)" = "$config_sum" ]; then mode=fresh; fi
+            zapret2_reference_defaults "$mode" || { echo 'Не удалось подготовить конфигурацию и ресурсы пресетов'; exit 1; }
+            : > "$journal/resources-done" || exit 1
         fi
         zapret2_reference_luci || { echo 'Не удалось подключить штатный интерфейс Routerich'; exit 1; }
+        zapret2_module_overlay_ready && rm -f "$journal/resources-done" "$journal/fresh-config" "$journal/fresh-config.new" &&
+            rmdir "$journal" || exit 1
     fi
     zapret_module_native_view "$id" >/dev/null ||
         { echo "Движок установлен, но пакет luci-app-$id не предоставил ожидаемые страницы LuCI"; exit 1; }
     echo 'Движок и штатный интерфейс LuCI установлены.'
+)
+
+zapret_module_download_scope() (
+    id=$1
+    format=$(zapret_module_manager) || exit 1
+    [ "$id" != zapret2 ] || . "$LIB/zapret2-reference.sh"
+    if [ -x "/etc/init.d/$id" ]; then
+        if [ "$id" = zapret2 ]; then
+            if [ "$(zapret_module_version "$id" "$format")" != "$OWS_ZAPRET2_VERSION" ]; then
+                echo 'Установлена другая сборка Zapret2. Переход требует переноса существующей конфигурации.' >&2
+                exit 1
+            fi
+        fi
+        case "$id" in
+            zapret2) if zapret2_module_loader_present; then exit 0; fi ;;
+            *) if zapret_module_native_view "$id" >/dev/null; then exit 0; fi ;;
+        esac
+        scope=luci
+    else
+        zapret_module_check_other "$id" >&2 || exit 1
+        scope=all
+    fi
+    if ! zapret_module_prepared "$id" "$format" "$scope"; then printf '%s\n' "$scope"; fi
 )
 
 zapret_module_action_allowed() {
@@ -271,24 +351,9 @@ zapret_module_execute() {
             )
             ;;
         install-latest)
-            if [ -x "$init" ]; then
-                if [ "$id" = zapret2 ]; then
-                    . "$LIB/zapret2-reference.sh"
-                    if [ "$(zapret_module_version "$id" "$(zapret_module_manager || :)")" != "$OWS_ZAPRET2_VERSION" ]; then
-                        echo 'Установлена другая сборка Zapret2. Переход требует переноса существующей конфигурации.'
-                        return 1
-                    fi
-                fi
-                if zapret_module_native_view "$id" >/dev/null; then
-                    echo 'Движок и штатный интерфейс LuCI уже установлены.'
-                    return 0
-                fi
-                scope=luci
-            else
-                zapret_module_check_other "$id" || return 1
-                scope=all
-            fi
-            zapret_module_download "$id" "$scope" && zapret_module_install "$id"
+            scope=$(zapret_module_download_scope "$id") || return 1
+            if [ -n "$scope" ]; then zapret_module_download "$id" "$scope" || return 1; fi
+            zapret_module_install "$id"
             ;;
         start|restart|enable|stop|disable)
             [ -x "$init" ] || { echo 'Служба не установлена'; return 1; }

@@ -101,7 +101,7 @@ return baseclass.extend({
             return info(id).then(function(data) {
                 if (!data || data.error || data.id !== id) throw new Error();
                 if (profiles.onState) profiles.onState(data);
-                var installAction = data.downloaded ? 'install' : 'install-latest';
+                var installAction = 'install-latest';
                 var packageSupported = !data.reference_arch || data.reference_arch === data.arch;
                 panel.replaceChildren(
                     E('p', {}, [
@@ -121,12 +121,17 @@ return baseclass.extend({
                         _('Для этой архитектуры пока нет сборки со штатным интерфейсом OWS.')) : '',
                     E('p', {}, data.native_view ? _('Штатный интерфейс LuCI доступен') :
                         _('Штатный интерфейс LuCI не найден')),
+                    data.repair_needed ? E('p', {role:'status'},
+                        _('Установку Zapret2 нужно завершить. Сохранённые стратегии и списки будут учтены при повторной попытке.')) : '',
                     data.conflict ? E('p', {}, _('Другой движок запущен или включён в автозапуск') + ' · ' + data.conflict) : '',
                     actions([
                         !data.installed ? control(_('Установить'), installAction,
                             data.arch && data.format && !data.conflict && packageSupported,
                             _('Установить движок и штатный интерфейс LuCI?')) : '',
-                        data.installed && !data.native_view ?
+                        data.repair_needed ? control(_('Завершить установку'), 'install-latest',
+                            data.native_view || data.format,
+                            _('Завершить установку штатного интерфейса и пресетов?')) : '',
+                        data.installed && !data.native_view && !data.repair_needed ?
                             control(_('Установить штатный интерфейс'), installAction,
                                 !data.reference_mismatch && data.format && (data.downloaded || data.arch),
                                 _('Установить пакет штатного интерфейса LuCI?')) : '',

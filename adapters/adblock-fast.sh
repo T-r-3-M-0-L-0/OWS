@@ -15,16 +15,52 @@ adblock_fast_selection_valid() {
     [ "${#revision}" -eq 64 ]
 }
 
-adblock_fast_apply_file() {
+adblock_fast_load_file() {
     local init_action=stop
     adblock_live_copy "$1" "$OWS_FAST_CONFIG" || return 1
     if adblock_fast_enabled; then init_action=restart; fi
     timeout -k 3 120 "$OWS_FAST_INIT" "$init_action"
 }
 
+adblock_fast_verify_dns() {
+    adblock_live_resolves 53 || { echo 'Локальный DNS на порту 53 не подтвердил разрешение имён.'; return 1; }
+}
+
+adblock_fast_verify_filter() {
+    local attempt status backend
+    for attempt in 1 2 3; do
+        status=$(timeout -k 1 3 ubus -S call service list '{"name":"adblock-fast"}' 2>/dev/null |
+            jq -r '.["adblock-fast"].data as $data |
+                if ($data.errors // [] | length) > 0 then "statusFail" else $data.status // "" end') || status=''
+        case "$status" in
+            statusSuccess) return 0 ;;
+            statusFail) break ;;
+            '')
+                backend=$(uci -q get adblock-fast.config.dns || echo dnsmasq.servers)
+                case "$backend" in
+                    dnsmasq.servers|dnsmasq.conf|dnsmasq.addnhosts) if ows_dns_list >/dev/null; then return 0; fi ;;
+                esac
+                ;;
+        esac
+        if [ "$attempt" -lt 3 ]; then sleep 1; fi
+    done
+    echo 'AdBlock Fast не подтвердил, что список блокировки активен.'
+    return 1
+}
+
+adblock_fast_apply_file() {
+    adblock_fast_load_file "$1" && adblock_fast_verify_dns || return 1
+    if adblock_fast_enabled; then adblock_fast_verify_filter; fi
+}
+
+adblock_fast_restore_file() {
+    adblock_fast_load_file "$1" || return 1
+    adblock_fast_verify_dns || echo 'Настройки восстановлены. DNS требуется отдельная проверка.'
+}
+
 adblock_fast_recover() {
     [ ! -f "$STATE/adblock-fast.pending" ] ||
-        ows_vpn_recover_file "$STATE/adblock-fast.pending" adblock_fast_apply_file
+        ows_vpn_recover_file "$STATE/adblock-fast.pending" adblock_fast_restore_file
 }
 
 adblock_fast_save() (
@@ -47,11 +83,13 @@ adblock_fast_save() (
         staged commit adblock-fast || exit 1
     [ "$(adblock_fast_revision)" = "$expected" ] && [ -z "$(uci -q changes adblock-fast)" ] || exit 1
     if cmp -s "$work/config/adblock-fast" "$OWS_FAST_CONFIG"; then exit 0; fi
+    if [ "$enabled" = 1 ]; then adblock_fast_verify_dns || exit 1; fi
     ows_vpn_commit_file "$OWS_FAST_CONFIG" "$work/config/adblock-fast" "$STATE/adblock-fast.pending" \
-        "$STATE/adblock-fast.previous" adblock_fast_apply_file
+        "$STATE/adblock-fast.previous" adblock_fast_apply_file adblock_fast_restore_file
 )
 
 adblock_fast_refresh() {
     [ -x "$OWS_FAST_INIT" ] && adblock_fast_enabled && adblock_fast_compatible || return 1
-    timeout -k 3 120 "$OWS_FAST_INIT" dl
+    adblock_fast_verify_dns && timeout -k 3 120 "$OWS_FAST_INIT" dl &&
+        adblock_fast_verify_dns && adblock_fast_verify_filter
 }

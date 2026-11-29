@@ -135,7 +135,9 @@ enqueue() (
         [ -f "$ticket" ] || break
         count=$((count + 1))
     done
-    [ "$count" -lt 16 ] || fail 'Queue is full'
+    limit=16
+    if [ "$kind:$1" = doh:watch ]; then limit=17; fi
+    [ "$count" -lt "$limit" ] || fail 'Queue is full'
     serial=$(cat "$RUN/serial" 2>/dev/null || echo 0)
     serial=$((serial + 1))
     printf '%s\n' "$serial" > "$RUN/serial"
@@ -225,7 +227,8 @@ process() (
 )
 
 process_module() {
-    local id=$1 kind=$2 result outcome action
+    local id=$1 kind=$2 mode=${3:-} result outcome action job scope
+    job=$JOBS/$id
     publish "$id" applying || return 1
     result=done
     outcome=0
@@ -317,7 +320,27 @@ process_module() {
                 zapret-module)
                     . "$LIB/zapret-module.sh"
                     . "$LIB/zapret-constructor.sh"
-                    zapret_module_execute "$action"
+                    case "$mode" in
+                        stage)
+                            rm -f "$job/package-scope.new" || exit 1
+                            if [ "${action#*:}" = download ]; then scope=all
+                            else scope=$(zapret_module_download_scope "${action%%:*}") || exit 1; fi
+                            if [ -n "$scope" ]; then
+                                . "$LIB/packages.sh"
+                                ows_ensure_tools $(zapret_module_download_tools "${action%%:*}") &&
+                                    printf '%s\n' "$scope" > "$job/package-scope.new"
+                            else
+                                zapret_module_install "${action%%:*}"
+                            fi
+                            ;;
+                        download)
+                            read -r scope < "$job/package-scope" || exit 1
+                            case "$scope" in all|luci) ;; *) exit 1 ;; esac
+                            zapret_module_download "${action%%:*}" "$scope" prepared
+                            ;;
+                        install-prepared) zapret_module_install "${action%%:*}" ;;
+                        *) zapret_module_execute "$action" ;;
+                    esac
                     ;;
                 *)
                     . "$LIB/vpn.sh"
@@ -325,21 +348,31 @@ process_module() {
                     "${kind}_execute" "$action" "$JOBS/$id/payload"
                     ;;
             esac
-        ) 3>&- 6>&- 7>&- 8>&- || outcome=$?
+        ) 3>&- 5>&- 6>&- 7>&- 8>&- || outcome=$?
         printf '%s\n' "$outcome" > "$JOBS/$id/exit"
     ) 2>&1 9>&- | tail -c 8192 > "$JOBS/$id/output" || return 1
     outcome=$(cat "$JOBS/$id/exit") || return 1
     case "$outcome" in
-        0) ;;
+        0)
+            if [ "$mode" = stage ] && [ -f "$job/package-scope.new" ]; then result=queued; fi
+            if [ "$mode" = download ] && [ "${action#*:}" = install-latest ]; then result=queued; fi
+            ;;
         3) result=rollback_failed; critical "$id" rollback_failed ;;
         *) result=operation_failed ;;
     esac
     if [ -n "${metric_sampler:-}" ]; then queue_profile_finish || :; fi
     publish "$id" "$result" || return 1
+    if [ "$mode" = stage ] && [ "$result" = queued ]; then
+        mv "$job/package-scope.new" "$job/package-scope" || return 1
+    fi
+    if [ "$mode" = download ] && [ "$result" = queued ]; then
+        mv "$job/package-scope" "$job/package-ready" || return 1
+    fi
     [ "$outcome" != 3 ]
 }
 
 diagnostic_job() {
+    if [ "$1" = zapret-module ] && [ -n "${3:-}" ] && [ -f "$JOBS/$3/package-scope" ]; then return 0; fi
     case "$1:$2" in
         dns:check|dns:check:*|doh:check|netshift:diag|tg-ws-proxy:check|steer:probe:*|steer:list-preview:small:*) return 0 ;;
         *) return 1 ;;
@@ -348,7 +381,7 @@ diagnostic_job() {
 
 process_diagnostic() (
     local id=$1 kind=$2 action=$3 lane=${4:-primary} partner=${5:-} status result
-    local active class paired_class budget metric_sampler=''
+    local active class paired_class budget mode='' metric_sampler=''
     exec 4>"$RUN/diagnostic-admission.lock"
     flock -x 4 || exit 1
     if [ "$lane" = pair ]; then
@@ -373,7 +406,8 @@ process_diagnostic() (
                 job_wait "$id" "$status" "$budget"
                 exit $?
             fi
-            if guard_queued_job "$id" "$status" "$kind" "$action"; then
+            if [ -f "$JOBS/$id/package-scope" ]; then mode=download; fi
+            if guard_queued_job "$id" "$status" "$kind" "$action" "$mode"; then
                 if [ "$lane" = primary ]; then
                     class=$(diagnostic_pair_class "$kind" "$action" || :)
                     printf '%s %s\n' "$id" "$class" > "$RUN/diagnostic-primary.job" || exit 1
@@ -382,7 +416,8 @@ process_diagnostic() (
                 trap 'queue_profile_stop_sampler' EXIT
                 trap 'exit 1' HUP INT TERM
                 queue_profile_start "$id" "$lane" || :
-                process_module "$id" "$kind" || exit 1
+                process_module "$id" "$kind" "$mode" || exit 1
+                if [ -f "$JOBS/$id/package-ready" ] && [ "$mode" = download ]; then exit 0; fi
             else
                 result=$?
                 [ "$result" = 75 ] && exit 0
@@ -405,6 +440,9 @@ diagnostic_worker() {
     flock -n 9 || fail 'Diagnostic worker already running'
     trap 'for child in $primary_pid $pair_pid; do kill "$child" 2>/dev/null || :; done; wait; exit 0' HUP INT TERM
     while :; do
+        if [ -f "$STATE/doh-live/auto" ] && [ "$(date +%s)" -ge "${next_doh_tick:-0}" ]; then
+            if enqueue doh watch >/dev/null; then next_doh_tick=$(($(date +%s) + 120)); fi
+        fi
         if [ -n "$primary_pid" ] && ! kill -0 "$primary_pid" 2>/dev/null; then
             wait "$primary_pid" || return 1
             if [ -f "$QUEUE/$primary_id" ]; then after_id=$primary_id; else after_id=''; fi
@@ -423,7 +461,7 @@ diagnostic_worker() {
             if [ -z "$primary_pid" ] && [ -n "$after_id" ] && ! [ "$id" \> "$after_id" ]; then continue; fi
             kind=$(cat "$JOBS/$id/kind" 2>/dev/null || :)
             action=$(cat "$JOBS/$id/action" 2>/dev/null || :)
-            diagnostic_job "$kind" "$action" || continue
+            diagnostic_job "$kind" "$action" "$id" || continue
             class=$(diagnostic_pair_class "$kind" "$action" || :)
             if [ -n "$primary_pid" ]; then
                 [ -n "$class" ] && [ "$class" != "$primary_class" ] || continue
@@ -452,14 +490,23 @@ diagnostic_worker() {
 }
 
 process_writer() (
-    local id=$1 kind=$2 action=$3 status
+    local id=$1 kind=$2 action=$3 pass=$4 status mode=''
     status=$(cat "$JOBS/$id/status.json" 2>/dev/null || :)
     case "$status" in
         *'"phase":"queued"'*|*'"phase":"waiting"'*)
             guard_queued_job "$id" "$status" "$kind" "$action" || exit $?
             case "$kind" in
                 zapret2|'') process "$id" 3>&- 7>&- 8>&- || exit 1 ;;
-                *) process_module "$id" "$kind" || exit 1 ;;
+                *)
+                    case "$kind:$action" in
+                        zapret-module:*:download|zapret-module:*:install-latest)
+                            if [ -f "$JOBS/$id/package-ready" ]; then mode=install-prepared
+                            elif [ "$pass" != once ]; then mode=stage; fi
+                            ;;
+                    esac
+                    process_module "$id" "$kind" "$mode" || exit 1
+                    if [ -f "$JOBS/$id/package-scope" ]; then exit 0; fi
+                    ;;
             esac
             ;;
         *'"phase":"applied"'*|*'"phase":"rolled_back"'*|*'"phase":"invalid_config"'*|*'"phase":"snapshot_failed"'*|*'"phase":"config_changed"'*|*'"phase":"config_busy"'*|*'"phase":"done"'*|*'"phase":"operation_failed"'*|*'"phase":"rollback_failed"'*|*'"phase":"interrupted"'*) ;;
@@ -475,7 +522,7 @@ writer_pass() {
         id=${ticket##*/}
         kind=$(cat "$JOBS/$id/kind" 2>/dev/null || :)
         action=$(cat "$JOBS/$id/action" 2>/dev/null || :)
-        if diagnostic_job "$kind" "$action"; then
+        if diagnostic_job "$kind" "$action" "$id"; then
             if [ "$pass" = once ]; then process_diagnostic "$id" "$kind" "$action" 9>&- || return 1; fi
             continue
         fi
@@ -484,7 +531,7 @@ writer_pass() {
         elif [ "$pass" = priority ]; then
             continue
         fi
-        if process_writer "$id" "$kind" "$action"; then
+        if process_writer "$id" "$kind" "$action" "$pass"; then
             if [ "$pass" != priority ]; then writer_pass priority || return 1; fi
             continue
         else
@@ -561,9 +608,6 @@ worker() {
         if [ -r "$LIB/stgws.sh" ] && [ "$(date +%s)" -ge "${next_stgws_tick:-0}" ]; then
             stgws_tick || :
             next_stgws_tick=$(($(date +%s) + 60))
-        fi
-        if [ -f /etc/ows/doh-live/auto ] && [ "$(date +%s)" -ge "${next_doh_tick:-0}" ]; then
-            enqueue doh watch >/dev/null && next_doh_tick=$(($(date +%s) + 120))
         fi
         if [ -f "$STATE/steer-live/direct-allowed" ] && [ "$(date +%s)" -ge "${next_steer_tick:-0}" ]; then
             enqueue steer watch >/dev/null && next_steer_tick=$(($(date +%s) + 60))

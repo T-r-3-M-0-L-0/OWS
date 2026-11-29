@@ -12,12 +12,11 @@ steer_owner() {
 }
 
 steer_health() {
-    local attempt=0
+    local attempt=0 health
     while [ "$attempt" -lt 12 ]; do
         if timeout 5 steer ctl diag 2>/dev/null |
             jq -e '.code==0 and (.stdout|fromjson|.fail==0 and (.checks|length)>0)' >/dev/null &&
-            timeout 5 steer ctl status 2>/dev/null |
-                jq -e '.code==0 and (.stdout|fromjson|.outputs|any(.[]; .up==true and .kind!="direct"))' >/dev/null &&
+            health=$(steer_runtime_health) && { [ "$health" = up ] || [ "$health" = no_routes ]; } &&
             timeout 5 nslookup -type=a www.google.com 127.0.0.1 2>/dev/null | grep -q '^Name:'; then
             return 0
         fi
