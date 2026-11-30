@@ -3,6 +3,7 @@
 'require rpc';
 'require view.ows-native as nativeView';
 'require view.ows-ui as owsUI';
+'require view.ows-system-templates as systemTemplates';
 
 var field = owsUI.field, button = owsUI.button;
 
@@ -32,12 +33,16 @@ return baseclass.extend({
     },
     init: function(id, followJob, profiles) {
         profiles = profiles || {};
+        var moduleName = id === 'zapret2' ? 'Zapret2' : 'Zapret 1';
+        var installLabel = _('Установить %s').format(moduleName);
+        var installConfirmation = _('Установить %s и его штатный интерфейс LuCI?').format(moduleName);
         var panel = E('div');
         var constructor = E('div');
         var message = E('p', {'aria-live':'polite'});
         var log = E('pre', {class:'ows-job-output',hidden:''});
         var busy = false;
         var constructorOpened = false;
+        var vpnSkip = id === 'zapret2' ? systemTemplates.vpnCompatibility(followJob, true) : null;
         var native = nativeView.tab({
             id: id + '-native',
             route: 'ows-native-' + id,
@@ -61,16 +66,22 @@ return baseclass.extend({
             }
         });
 
-        function submit(name, confirmation) {
-            if (busy || (confirmation && !window.confirm(confirmation))) return;
+        function submit(name, confirmation, onComplete) {
+            if (busy || (confirmation && !window.confirm(confirmation))) return false;
             busy = true;
             log.hidden = true;
-            message.textContent = _('Ставим действие в очередь…');
-            action(id, name).then(function(result) {
-                if (!result.job) throw new Error(result.error || _('Задание недоступно.'));
-                message.textContent = _('Действие в очереди.');
+            message.textContent = _('Ставим действие для %s в очередь…').format(moduleName);
+            action(id, name).then(owsUI.checked).then(function(result) {
+                if (!result.job) throw new Error(_('Задание недоступно.'));
+                var jobLabel = moduleName + ' · ' + result.job + ' · ';
+                message.textContent = jobLabel + _('В очереди');
                 followJob(result.job, function(finalState) {
-                    message.textContent = finalState.phase === 'done' ? _('Действие завершено.') : _('Действие не выполнено.');
+                    if (finalState.job !== result.job || finalState.kind !== 'zapret-module' || finalState.action !== id + ':' + name) {
+                        busy = false;
+                        message.textContent = jobLabel + _('Команда задания не совпадает с запрошенной.');
+                        return;
+                    }
+                    message.textContent = jobLabel + (finalState.phase === 'done' ? _('Действие завершено.') : _('Действие не выполнено.'));
                     jobOutput(result.job).then(function(details) {
                         log.textContent = details.output || '';
                         try {
@@ -85,12 +96,14 @@ return baseclass.extend({
                         if (constructorOpened) refreshConstructor();
                         if (finalState.phase === 'done' && ['import-resources','builder-create','builder-apply'].includes(name) && profiles.onApplied)
                             profiles.onApplied();
+                        if (onComplete) onComplete();
                     });
                 });
             }).catch(function(error) {
                 busy = false;
                 message.textContent = error.message || _('Запрос отклонён.');
             });
+            return true;
         }
 
         function control(label, name, enabled, confirmation) {
@@ -101,7 +114,6 @@ return baseclass.extend({
             return info(id).then(function(data) {
                 if (!data || data.error || data.id !== id) throw new Error();
                 if (profiles.onState) profiles.onState(data);
-                var installAction = 'install-latest';
                 var packageSupported = !data.reference_arch || data.reference_arch === data.arch;
                 panel.replaceChildren(
                     E('p', {}, [
@@ -123,19 +135,23 @@ return baseclass.extend({
                         _('Штатный интерфейс LuCI не найден')),
                     data.repair_needed ? E('p', {role:'status'},
                         _('Установку Zapret2 нужно завершить. Сохранённые стратегии и списки будут учтены при повторной попытке.')) : '',
+                    data.reference_ui_available ? E('p', {role:'status'},
+                        _('Установлена другая редакция штатного интерфейса Zapret2. Доступен интерфейс из комплекта OWS.')) : '',
                     data.conflict ? E('p', {}, _('Другой движок запущен или включён в автозапуск') + ' · ' + data.conflict) : '',
                     actions([
-                        !data.installed ? control(_('Установить'), installAction,
+                        !data.installed ? control(installLabel, 'install-latest',
                             data.arch && data.format && !data.conflict && packageSupported,
-                            _('Установить движок и штатный интерфейс LuCI?')) : '',
-                        data.repair_needed ? control(_('Завершить установку'), 'install-latest',
+                            installConfirmation) : '',
+                        data.repair_needed ? control(_('Завершить установку %s').format(moduleName), 'install-latest',
                             data.native_view || data.format,
                             _('Завершить установку штатного интерфейса и пресетов?')) : '',
+                        data.reference_ui_available ? control(_('Подключить интерфейс из OWS'), 'install-latest', true,
+                            _('Заменить файлы штатного интерфейса Zapret2 комплектом OWS и добавить недостающие ресурсы?')) : '',
                         data.installed && !data.native_view && !data.repair_needed ?
-                            control(_('Установить штатный интерфейс'), installAction,
+                            control(_('Установить штатный интерфейс %s').format(moduleName), 'install-latest',
                                 !data.reference_mismatch && data.format && (data.downloaded || data.arch),
                                 _('Установить пакет штатного интерфейса LuCI?')) : '',
-                        control(_('Скачать пакеты'), 'download', data.arch && data.format && packageSupported),
+                        control(_('Скачать пакеты %s').format(moduleName), 'download', data.arch && data.format && packageSupported),
                         data.id === 'zapret2' && data.installed && !data.reference_mismatch ?
                             control(_('Импортировать стратегии и ресурсы'), 'import-resources', true,
                                 _('Добавить отсутствующие стратегии, пресеты, Lua и blob-файлы и заполнить пустые штатные списки?')) : '',
@@ -145,8 +161,10 @@ return baseclass.extend({
                         data.installed ? control(_('Перезапустить'), 'restart', data.running && !data.conflict) : '',
                         data.installed ? control(data.enabled ? _('Выключить автозапуск') : _('Включить автозапуск'),
                             data.enabled ? 'disable' : 'enable', data.enabled || !data.conflict) : ''
-                    ])
+                    ]),
+                    data.installed && vpnSkip ? E('div', {class:'ows-section'}, vpnSkip.content) : ''
                 );
+                if (data.installed && vpnSkip) return vpnSkip.activate();
             }).catch(function() {
                 panel.replaceChildren(E('p', {}, _('Не удалось прочитать состояние службы.')));
             });
@@ -214,6 +232,7 @@ return baseclass.extend({
         }
 
         return {status:panel, native:native, constructor:constructor,
-            feedback:E('div', {}, [message, log]), refresh:refresh, loadConstructor:refreshConstructor};
+            feedback:E('div', {}, [message, log]), refresh:refresh, loadConstructor:refreshConstructor,
+            install:function(onComplete) { return submit('install-latest', installConfirmation, onComplete); }};
     }
 });

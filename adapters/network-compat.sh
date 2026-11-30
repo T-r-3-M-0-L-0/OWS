@@ -4,10 +4,21 @@ OWS_NET=/etc/ows/network-compat
 OWS_NET_PENDING=/etc/ows/network-compat.pending
 OWS_NET_INCLUDE=/usr/share/nftables.d/ruleset-post/90-ows-zskip.nft
 OWS_NET_OLD_INCLUDE=/usr/share/nftables.d/ruleset-post/90-zm-zskip.nft
+OWS_NET_CGROUP_ROOT=/sys/fs/cgroup/services
+OWS_NET_VPN_SERVICES='steer sing-box netshift netshift-naive mihomo xray v2ray tailscale podkop podkop-plus podkop-engine passwall passwall2'
 OWS_NET_CRON=/etc/crontabs/root
 OWS_NET_ZONES='ru su xn--p1ai'
 
 network_owned() { [ -d "$OWS_NET" ]; }
+
+network_can_initialize() {
+    local manager=${OWS_SYSTEM_MANAGER:-/opt/zapret-manager-luci}
+    [ ! -e "$manager/backend.sh" ] && [ ! -L "$manager/backend.sh" ] &&
+        [ ! -e "$OWS_NET_PENDING" ] && [ ! -L "$OWS_NET_PENDING" ] &&
+        [ ! -e "$OWS_NET_INCLUDE" ] && [ ! -L "$OWS_NET_INCLUDE" ]
+}
+
+network_zapret_installed() { [ -x /etc/init.d/zapret ] || [ -x /etc/init.d/zapret2 ]; }
 
 network_mode() {
     local value
@@ -117,11 +128,70 @@ network_nft_render() {
     printf '%s\n' '    }' '}'
 }
 
-network_vpn_sync() (
+network_vpn_socket_key() {
+    local service path inode mark groups=''
+    for service in $OWS_NET_VPN_SERVICES; do
+        path=$OWS_NET_CGROUP_ROOT/$service
+        [ -d "$path" ] || continue
+        inode=$(ls -id "$path" 2>/dev/null | awk 'NR==1 && $1~/^[0-9]+$/ {print $1}')
+        if [ -n "$inode" ]; then groups="$groups $service:$inode"; fi
+    done
+    [ -n "$groups" ] && mark=$(network_nft_mark) || return 1
+    printf '%s%s\n' "$mark" "$groups"
+}
+
+network_vpn_socket_render() {
+    local mark=$1 group
+    shift
+    # Keep the runtime table name used by earlier OWS builds.
+    printf '%s\n' 'destroy table inet ows_zskip_steer' 'table inet ows_zskip_steer {' '    chain out {'
+    printf '%s\n' '        type filter hook output priority 50; policy accept;'
+    for group do
+        printf '        socket cgroupv2 level 2 "services/%s" meta mark set meta mark | %s\n' "${group%%:*}" "$mark"
+    done
+    printf '%s\n' '    }' '}'
+}
+
+network_vpn_socket_state() {
+    local key=${1-} applied
+    if [ "$#" = 0 ]; then key=$(network_vpn_socket_key || :); fi
+    if [ -z "$key" ]; then echo waiting; return; fi
+    applied=$(cat "${RUN:-/tmp/ows}/steer-zskip" 2>/dev/null || :)
+    if [ "$applied" = "$key unsupported" ]; then echo unsupported
+    elif [ "$applied" = "$key active" ] && nft -t list table inet ows_zskip_steer >/dev/null 2>&1; then echo active
+    else echo waiting; fi
+}
+
+network_vpn_socket_drop() {
+    if nft -t list table inet ows_zskip_steer >/dev/null 2>&1; then
+        printf 'destroy table inet ows_zskip_steer\n' | nft -f -
+    fi
+}
+
+network_vpn_socket_sync() (
+    local marker=${RUN:-/tmp/ows}/steer-zskip key applied temp
+    if [ "$1" = off ] || ! key=$(network_vpn_socket_key); then
+        network_vpn_socket_drop && rm -f "$marker"
+        exit $?
+    fi
+    applied=$(cat "$marker" 2>/dev/null || :)
+    if [ "$applied" = "$key active" ] && nft -t list table inet ows_zskip_steer >/dev/null 2>&1; then exit 0; fi
+    if [ "$applied" = "$key unsupported" ] && [ "${2:-}" != force ]; then exit 0; fi
+    temp=$(mktemp "${marker}.XXXXXX") || exit 1
+    trap 'rm -f "$temp"' EXIT
+    network_vpn_socket_render $key > "$temp" || exit 1
+    if ! nft -c -f "$temp" >/dev/null 2>&1; then
+        printf '%s unsupported\n' "$key" > "$temp" && mv -f "$temp" "$marker"
+        exit $?
+    fi
+    nft -f "$temp" && printf '%s active\n' "$key" > "$temp" && mv -f "$temp" "$marker"
+)
+
+network_vpn_tunnels_sync() (
     local mode=$1 temporary file="$OWS_NET_INCLUDE"
     network_owned && [ ! -e "$OWS_NET_PENDING" ] || exit 1
     case "$mode" in on|off) ;; *) exit 1 ;; esac
-    if [ "$mode" = off ] || { [ ! -x /etc/init.d/zapret ] && [ ! -x /etc/init.d/zapret2 ]; }; then
+    if [ "$mode" = off ] || ! network_zapret_installed; then
         [ ! -e "$file" ] && ! nft -t list table inet ows_zskip >/dev/null 2>&1 && exit 0
         printf 'destroy table inet ows_zskip\n' | nft -f - && rm -f "$file"
         exit $?
@@ -134,6 +204,13 @@ network_vpn_sync() (
     nft -c -f "$temporary" && nft -f "$temporary" && system_copy "$temporary" "$file"
 )
 
+network_vpn_sync() {
+    local mode=$1
+    network_vpn_tunnels_sync "$mode" || return 1
+    if ! network_zapret_installed; then mode=off; fi
+    network_vpn_socket_sync "$mode" "${2:-}"
+}
+
 network_tick() {
     local mode vpn result=0
     network_owned && [ ! -e "$OWS_NET_PENDING" ] || return 0
@@ -143,15 +220,32 @@ network_tick() {
 }
 
 network_json() {
-    local lines
+    local lines vpn_mode=off socket_key socket_state group
     json_add_object network
+    if network_zapret_installed; then json_add_boolean zapret_installed 1; fi
+    if network_can_initialize; then json_add_boolean can_initialize 1; fi
     if network_owned; then
         json_add_boolean managed 1
-        json_add_string vpn "$(cat "$OWS_NET/vpn" 2>/dev/null)"
+        vpn_mode=$(cat "$OWS_NET/vpn" 2>/dev/null || echo off)
         if nft -t list table inet ows_zskip >/dev/null 2>&1; then json_add_boolean vpn_active 1; fi
+        if [ "$vpn_mode" = on ]; then
+            socket_key=$(network_vpn_socket_key || :)
+            socket_state=$(network_vpn_socket_state "$socket_key")
+            json_add_string vpn_socket "$socket_state"
+            case "$socket_key" in
+                *' steer:'*) json_add_string steer_socket "$socket_state" ;;
+                *) json_add_string steer_socket waiting ;;
+            esac
+            if [ "$socket_state" = active ]; then
+                json_add_array vpn_socket_services
+                for group in ${socket_key#* }; do json_add_string '' "${group%%:*}"; done
+                json_close_array
+            fi
+        fi
         json_add_string dns "$(network_mode "$OWS_NET/split-dns")"
         json_add_string resolvers "$(sed -nE 's@^[^ ]+ server /ru/([^ ]+)$@\1@p' "$OWS_NET/dns.desired" | awk '!seen[$0]++ {printf "%s%s", (n++ ? " " : ""), $0}')"
         lines=$(wc -l < "$OWS_NET/dns.desired"); json_add_int rules "$lines"
     fi
+    json_add_string vpn "$vpn_mode"
     json_close_object
 }

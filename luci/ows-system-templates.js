@@ -22,6 +22,37 @@ var control = {
 
 var engines = [['zapret','Zapret'],['zapret2','Zapret2']];
 var dnsModes = {isp:_('DNS провайдера'),yandex:_('Яндекс DNS'),off:_('Выключено')};
+var networkControl = Object.assign({}, control, {
+    select:function(data) {
+        var available = data.control && data.control.ready;
+        return {ready:available && (data.managed || data.can_initialize),
+            can_takeover:available && !data.managed && !data.can_initialize};
+    },
+    value:function(state) { return state.ready ? 'OWS' : _('Ожидает передачи'); },
+    action:'net:takeover'
+});
+var vpnFields = [
+    {label:_('Туннельные интерфейсы'),value:function(data) {
+        if (data.vpn !== 'on') return enabled(false);
+        if (!data.zapret_installed) return _('Ожидает установки Zapret или Zapret2');
+        return data.vpn_active ? enabled(true) : _('Ожидает применения');
+    }},
+    {label:_('Исходящие соединения VPN-служб'),visible:function(data) { return data.vpn === 'on' && data.zapret_installed; },
+        value:function(data) {
+            if (data.vpn_socket === 'active') return (data.vpn_socket_services || []).join(', ') || _('Исключены из обработки');
+            if (data.vpn_socket === 'unsupported') return _('Текущий набор правил сокетов не применён');
+            return _('Ожидает запуска VPN-службы или применения правил');
+        }}
+];
+var vpnActions = [
+    {id:'net:vpn:on',label:_('Исключить трафик VPN'),requiresInstalled:false,visible:function(data) { return data.vpn === 'off'; }},
+    {id:'net:vpn:off',label:_('Вернуть обработку VPN'),requiresInstalled:false,visible:function(data) { return data.vpn === 'on'; }},
+    {id:'net:vpn:socket',label:_('Установить kmod-nft-socket'),requiresInstalled:false,
+        visible:function(data) { return data.vpn === 'on' && data.vpn_socket === 'unsupported'; },
+        confirmation:_('Установить поддержку сокетов nftables из репозитория OpenWrt для исходящих соединений VPN-служб?')}
+];
+function networkState(data) { return Object.assign({}, data.network, {control:data.control}); }
+
 var modules = {
     quic: {
         label:_('Блокировка QUIC'),
@@ -68,28 +99,15 @@ var modules = {
     network: {
         label:_('Сетевые исключения'),
         description:_('Исключение исходящего трафика VPN из обработки Zapret и отдельный DNS для .ru, .su и .рф.'),
-        control:{
-            select:function(data) {
-                var available = data.control && data.control.ready;
-                return {ready:available && data.managed,can_takeover:available && !data.managed,
-                    owner:available && data.managed ? 'ows' : 'pending'};
-            },
-            value:function(state) { return state.ready ? 'OWS' : _('Ожидает передачи'); },
-            action:'net:takeover'
-        },
-        fields:[
-            {label:_('Исключение VPN'),value:function(data) {
-                return data.vpn === 'on' && !data.vpn_active ? _('Ожидает применения') : data.vpn ? enabled(data.vpn === 'on') : '';
-            }},
+        control:networkControl,
+        fields:vpnFields.concat([
             {label:_('DNS для .ru, .su, .рф'),value:function(data) { return dnsModes[data.dns]; }},
             {label:_('DNS-серверы'),visible:function(data) { return !!data.resolvers; },value:function(data) { return data.resolvers; }},
             {label:_('Правила dnsmasq'),visible:function(data) { return data.rules != null; },value:function(data) { return data.rules; }}
-        ],
-        actions:[
-            {id:'net:check',label:_('Сверить правила'),requiresInstalled:false,visible:function(data) { return data.managed; }},
-            {id:'net:vpn:on',label:_('Исключить трафик VPN'),requiresInstalled:false,visible:function(data) { return data.vpn === 'off'; }},
-            {id:'net:vpn:off',label:_('Вернуть обработку VPN'),requiresInstalled:false,visible:function(data) { return data.vpn === 'on'; }}
-        ].concat(Object.keys(dnsModes).map(function(mode) {
+        ]),
+        actions:vpnActions.concat([
+            {id:'net:check',label:_('Сверить правила'),requiresInstalled:false,visible:function(data) { return data.managed; }}
+        ], Object.keys(dnsModes).map(function(mode) {
             return {id:'net:dns:' + mode,label:mode === 'off' ? _('Выключить отдельный DNS') : dnsModes[mode],requiresInstalled:false,
                 visible:function(data) { return data.managed && data.dns !== mode; }};
         }))
@@ -132,6 +150,20 @@ var modules = {
 };
 
 return baseclass.extend({
+    vpnCompatibility: function(followJob, useSwitch) {
+        return serviceView.tab({id:'vpn-zapret-compatibility',name:_('Совместимость с Zapret и Zapret2')}, followJob, {
+            statusMethod:'system_info', actionMethod:'system_action', select:networkState, control:networkControl,
+            readError:_('Не удалось прочитать состояние VPN-исключений.'),
+            description:useSwitch ? _('Исключает трафик VPN-туннелей и исходящие соединения поддерживаемых VPN-служб. Если VPN подключается только благодаря Zapret2, оставьте переключатель выключенным.') :
+                _('Трафик VPN-туннелей и исходящие соединения поддерживаемых VPN-служб пропускаются мимо обработки Zapret и Zapret2. Настройка общая с «Обзор → Сетевые исключения».'),
+            toggle:useSwitch ? {label:_('Не трогать трафик VPN'), value:function(data) { return data.vpn === 'on'; },
+                action:function(checked) { return checked ? 'net:vpn:on' : 'net:vpn:off'; }} : null,
+            fields:vpnFields,
+            actions:(useSwitch ? vpnActions.filter(function(action) { return action.id === 'net:vpn:socket'; }) : vpnActions)
+                .concat({id:'net:vpn:check',label:_('Сверить исключения VPN'),requiresInstalled:false,
+                visible:function(data) { return data.managed && data.vpn === 'on'; }})
+        });
+    },
     tabs: function(followJob, overrides) {
         return Object.keys(modules).map(function(id) {
             var override = overrides && overrides[id];

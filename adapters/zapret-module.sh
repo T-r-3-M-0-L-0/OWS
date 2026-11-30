@@ -54,19 +54,25 @@ zapret_module_native_view() {
     esac
 }
 
-zapret2_module_overlay_ready() {
+zapret2_module_overlay_present() {
     local dir=${1:-/www/luci-static/resources/view/zapret2} asset
     for asset in main.js lists.js app.js service.js loader.js version.json; do
         [ -s "$dir/$asset" ] || return 1
     done
-    grep -Fq '.ows.' "$dir/version.json"
+}
+
+zapret2_module_overlay_ready() {
+    local dir=${1:-/www/luci-static/resources/view/zapret2}
+    zapret2_module_overlay_present "$dir" && grep -Fq '.ows.' "$dir/version.json"
 }
 
 zapret2_module_loader_present() { [ -s /www/luci-static/resources/view/zapret2/loader.js ]; }
 
+zapret2_module_install_pending() { [ -e "${STATE:-/etc/ows}/zapret2-install.pending" ]; }
+
 zapret_module_complete() {
     [ -x "/etc/init.d/$1" ] && zapret_module_native_view "$1" >/dev/null || return 1
-    [ "$1" != zapret2 ] || { [ ! -e "$STATE/zapret2-install.pending" ] && zapret2_module_overlay_ready; }
+    [ "$1" != zapret2 ] || { ! zapret2_module_install_pending && zapret2_module_overlay_ready; }
 }
 
 zapret_module_prepared() {
@@ -102,7 +108,11 @@ zapret_module_info() (
             json_add_boolean reference_mismatch 1
         fi
         if [ -x "$init" ] && [ "$version" = "$OWS_ZAPRET2_VERSION" ] && ! zapret_module_complete "$id"; then
-            json_add_boolean repair_needed 1
+            if zapret2_module_install_pending || ! zapret2_module_overlay_present; then
+                json_add_boolean repair_needed 1
+            else
+                json_add_boolean reference_ui_available 1
+            fi
         fi
     fi
     [ ! -x "$init" ] || json_add_boolean installed 1
@@ -169,6 +179,12 @@ zapret_module_download_tools() {
     if [ "$1" = zapret ]; then printf '%s\n' unzip; fi
 }
 
+zapret_module_prepare_download() {
+    local id=$1 host=packages.routerich.ru
+    if [ "$id" = zapret ]; then host=api.github.com; fi
+    ows_ensure_download_tools "$host" $(zapret_module_download_tools "$id")
+}
+
 zapret_module_download() (
     umask 077
     id=$1
@@ -182,7 +198,7 @@ zapret_module_download() (
         missing=$(ows_missing_packages "$@") && [ -z "$missing" ] ||
             { echo 'Изменился набор утилит для скачивания пакетов'; exit 1; }
     else
-        ows_ensure_tools "$@" || exit 1
+        zapret_module_prepare_download "$id" || exit 1
     fi
     ows_staging_limit "$RUN" >/dev/null || { echo 'Для подготовки пакетов нужен запас RAM и свободное место в /tmp'; exit 1; }
     mkdir -p "$RUN/packages"
@@ -235,6 +251,15 @@ zapret_module_check_other() {
     fi
 }
 
+zapret_module_drop_prepared() {
+    local dir=$1 format=$2
+    [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+    if ! rm -f -- "$dir/core.$format" "$dir/luci.$format" "$dir/version" "$dir/SHA256SUMS"; then
+        echo 'Не удалось очистить временные файлы пакетов.' >&2
+    fi
+    rmdir "$dir" 2>/dev/null || :
+}
+
 zapret_module_install() (
     id=$1
     init=/etc/init.d/$id
@@ -252,6 +277,7 @@ zapret_module_install() (
         lock_zapret2 || { echo 'Дождитесь завершения проверки Zapret2'; exit 1; }
     fi
     if zapret_module_complete "$id"; then
+        zapret_module_drop_prepared "$prepared" "$format"
         echo 'Движок и штатный интерфейс LuCI уже установлены.'
         exit 0
     fi
@@ -298,6 +324,7 @@ zapret_module_install() (
     fi
     zapret_module_native_view "$id" >/dev/null ||
         { echo "Движок установлен, но пакет luci-app-$id не предоставил ожидаемые страницы LuCI"; exit 1; }
+    zapret_module_drop_prepared "$prepared" "$format"
     echo 'Движок и штатный интерфейс LuCI установлены.'
 )
 

@@ -276,7 +276,9 @@ return baseclass.extend({
                     select.checked = selectedNode === node.index;
                     select.addEventListener('change', function() { selectedNode = node.index; });
                     var value = measurements[key];
-                    var state = value === null ? _('Проверяется') : value ? (value.ok ? _('Доступен') : _('Нет ответа')) : '—';
+                    var state = value === null ? _('Ожидает результата') : !value ? '—' :
+                        value.stale ? _('Результат устарел') : value.unavailable ? _('Проверка не выполнена') :
+                        value.ok ? _('Доступен') : _('Нет ответа');
                     return E('tr', {class:'tr'}, [
                         select, node.name || '#' + node.index, state, value && value.ok ? metricLabel(value) : '—',
                         value && value.ok && Number.isFinite(value.ttfb_ms) && value.ttfb_ms > 0 ?
@@ -374,7 +376,7 @@ return baseclass.extend({
                     var target = source.value + ':' + selectedNode;
                     var key = data.revision + ':' + target;
                     if (submit(null, 'probe_node', target + ':' + data.revision, function(detail) {
-                        measurements[key] = detail.probe || {ok:false};
+                        measurements[key] = detail.probe || {unavailable:true};
                         renderNodes();
                     })) {
                         measurements[key] = null;
@@ -776,6 +778,7 @@ return baseclass.extend({
             return {id:'vpn-' + entry.id + '-' + id, label:label, content:content,
                 activate:function() {
                     if (id === 'connections' && sections.includes('nodes')) refreshWorkingState();
+                    if (id === 'connections' && runtime.compatibility) runtime.compatibility.activate();
                     return load(false);
                 }};
         }
@@ -795,6 +798,7 @@ return baseclass.extend({
                     sections.includes('connections') || sections.includes('nodes') ? panels.connections : '',
                     subsection(_('Выходы · рабочее состояние'), runtime.outputs),
                     subsection(_('Маршруты · рабочие правила'), runtime.routes),
+                    runtime.compatibility ? subsection(runtime.compatibility.label, runtime.compatibility.content) : '',
                     sections.includes('settings') ? subsection(_('Настройки DNS и выхода'), panels.settings) : ''
                 ]))];
                 if (sections.includes('services')) tabs.push(tab('services', _('Сервисы'),

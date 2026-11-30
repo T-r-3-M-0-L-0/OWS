@@ -327,7 +327,7 @@ process_module() {
                             else scope=$(zapret_module_download_scope "${action%%:*}") || exit 1; fi
                             if [ -n "$scope" ]; then
                                 . "$LIB/packages.sh"
-                                ows_ensure_tools $(zapret_module_download_tools "${action%%:*}") &&
+                                zapret_module_prepare_download "${action%%:*}" &&
                                     printf '%s\n' "$scope" > "$job/package-scope.new"
                             else
                                 zapret_module_install "${action%%:*}"

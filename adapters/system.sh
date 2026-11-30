@@ -311,7 +311,7 @@ system_zram_change() (
 system_action_valid() {
     case "$1" in
         takeover|quic:on|quic:off|ipv6:zapret:on|ipv6:zapret:off|ipv6:zapret2:on|ipv6:zapret2:off|zram:install|zram:on|zram:off|\
-        net:takeover|net:check|net:vpn:on|net:vpn:off|net:dns:isp|net:dns:yandex|net:dns:off) return 0 ;;
+        net:takeover|net:check|net:vpn:on|net:vpn:off|net:vpn:check|net:vpn:socket|net:dns:isp|net:dns:yandex|net:dns:off) return 0 ;;
         zram:configure:*)
             printf '%s\n' "${1#zram:configure:}" | awk -F: '
                 NR==1 && NF==3 && $1~/^(0|[1-9][0-9]{0,4})$/ && $2~/^[a-z0-9_-]{1,16}$/ &&

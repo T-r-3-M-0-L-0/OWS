@@ -95,7 +95,9 @@ ows_install_release() (
     arch=${DISTRIB_ARCH:-}
     case "$arch" in ''|*[!A-Za-z0-9_-]*) echo 'Не удалось определить архитектуру OpenWrt'; exit 1 ;; esac
     ows_staging_limit "$RUN" >/dev/null || { echo 'Для подготовки пакетов нужен запас RAM и свободное место в /tmp'; exit 1; }
-    ows_ensure_tools curl jq timeout sha256sum || exit 1
+    host=api.github.com
+    if [ "$module" = stgws ]; then host=gitlab.com; fi
+    ows_ensure_download_tools "$host" curl jq timeout sha256sum || exit 1
     work=$(mktemp -d "$RUN/.module-install.XXXXXX") || exit 1
     trap 'rm -rf "$work"' EXIT
     if [ "$module" = stgws ]; then

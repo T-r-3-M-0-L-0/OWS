@@ -12,9 +12,5 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install BusyBox and jq
         run: sudo apt-get update && sudo apt-get install -y busybox jq
-      - name: Check shell and LuCI syntax
-        run: |
-          git ls-files -z -- '*.sh' '*.init' '*.rpc' 'bin/ows' '*/tspu-test' | xargs -0 -n 1 busybox ash -n
-          git ls-files -z -- 'luci/*.js' 'modules/zapret2/ui/*.js' | xargs -0 -n 1 node --check
-      - name: Run regression checks
-        run: busybox ash tests/smoke.sh
+      - name: Check syntax and run regression scenarios
+        run: sh tests/check.sh

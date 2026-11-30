@@ -27,6 +27,14 @@ return baseclass.extend({
         function renderActions() {
             var controls = [owsUI.button(_('Обновить состояние'), load, busy || !!pending)];
             var ownership = control();
+            var toggle = template.toggle;
+            if (toggle) {
+                var input = E('input', {type:'checkbox',role:'switch'});
+                input.checked = !!service && toggle.value(service);
+                input.disabled = !service || busy || !!pending || !canWrite();
+                input.addEventListener('change', function() { submit(toggle.action(input.checked)); });
+                controls.unshift(E('label', {}, [input, ' ', toggle.label]));
+            }
             if (ownership && ownership.can_takeover) {
                 controls.push(owsUI.button(template.control.actionLabel, function() {
                     submit(template.control.action);

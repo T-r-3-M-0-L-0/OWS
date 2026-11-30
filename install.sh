@@ -226,12 +226,11 @@ else
         [ ! -e /usr/lib/ows ] && [ ! -L /usr/lib/ows ] || fail 'OWS data or libraries already exist'
 fi
 if [ "$luci" = 1 ]; then
-    [ -x /etc/init.d/rpcd ] || fail 'LuCI requires the rpcd service'
-    required_tools="$required_tools jshn jsonfilter ubus"
-    for dir in /usr/share/rpcd/acl.d /usr/share/luci/menu.d /www/luci-static/resources/view; do
+    required_tools="$required_tools rpcd jshn jsonfilter ubus"
+    for dir in /usr/share/luci/menu.d /www/luci-static/resources/view; do
         [ -d "$dir" ] || fail "LuCI directory missing: $dir"
     done
-    for dir in /usr/libexec /usr/libexec/rpcd; do
+    for dir in /usr/libexec /usr/libexec/rpcd /usr/share/rpcd/acl.d; do
         [ -d "$dir" ] || { [ ! -e "$dir" ] && [ ! -L "$dir" ]; } ||
             fail "Expected a directory for rpcd: $dir"
     done
@@ -276,6 +275,7 @@ exec 8>/tmp/ows/submit.lock
 flock -n 8 || fail 'OWS is receiving a job'
 upgrade_ready
 ows_ensure_tools $required_tools 7>&- 8>&- || exit 1
+if [ "$luci" = 1 ] && [ ! -d /usr/share/rpcd/acl.d ]; then fail 'rpcd did not provide /usr/share/rpcd/acl.d'; fi
 flash_preflight || fail 'Could not estimate OWS flash usage'
 
 backup=$(mktemp -d /root/ows-upgrade.XXXXXX)
@@ -313,7 +313,11 @@ archive_upgrade() (
 )
 
 activate_rpc() {
-    /etc/init.d/rpcd reload 7>&- 8>&- || return 1
+    if /etc/init.d/rpcd status 7>&- 8>&- >/dev/null 2>&1; then
+        /etc/init.d/rpcd reload 7>&- 8>&- || return 1
+    else
+        /etc/init.d/rpcd start 7>&- 8>&- || return 1
+    fi
     for attempt in 1 2 3 4 5; do
         [ "$(ubus -S list ows 2>/dev/null)" != ows ] || return 0
         sleep 1

@@ -136,11 +136,28 @@ network_execute() (
         net:takeover) network_takeover ;;
         net:check)
             network_owned && network_tick && echo 'Правила VPN и DNS сверены.' ;;
+        net:vpn:check)
+            network_owned && mode=$(cat "$OWS_NET/vpn") && network_vpn_sync "$mode" force &&
+                echo 'Исключения VPN сверены.' ;;
+        net:vpn:socket)
+            network_owned && network_zapret_installed && [ "$(cat "$OWS_NET/vpn")" = on ] &&
+                [ "$(network_vpn_socket_state)" = unsupported ] ||
+                { system_error 'Поддержка сокетов нужна, когда исключения включены и VPN-служба запущена.'; exit 1; }
+            . "$LIB/packages.sh"
+            ows_install_repo_packages kmod-nft-socket && network_vpn_sync on force || exit 1
+            [ "$(network_vpn_socket_state)" = active ] ||
+                { system_error 'Файрвол не подтвердил исключение исходящих соединений VPN-служб.'; exit 1; }
+            echo 'Правила для исходящих соединений VPN-служб применены.' ;;
         net:dns:*) network_split_sync "${1##*:}" ;;
         net:vpn:*)
             mode=${1##*:}
+            if ! network_owned; then
+                network_can_initialize || { system_error 'Сначала передайте управление сетевыми исключениями OWS.'; exit 1; }
+                [ "$mode" != off ] || exit 0
+                network_takeover || exit 1
+            fi
             temp=$(mktemp "$OWS_NET/.vpn.XXXXXX") || exit 1
             trap 'rm -f "$temp"' EXIT
-            printf '%s\n' "$mode" > "$temp" && network_vpn_sync "$mode" && mv "$temp" "$OWS_NET/vpn" ;;
+            printf '%s\n' "$mode" > "$temp" && network_vpn_sync "$mode" force && mv "$temp" "$OWS_NET/vpn" ;;
     esac
 )

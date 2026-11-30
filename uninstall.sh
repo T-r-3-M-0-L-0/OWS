@@ -259,7 +259,7 @@ remove_network_state() {
         done < "$work/split-dns"
         uci -q commit dhcp || return 1
     fi
-    rm -f /usr/share/nftables.d/ruleset-post/90-ows-zskip.nft && delete_table ows_zskip
+    rm -f /usr/share/nftables.d/ruleset-post/90-ows-zskip.nft && delete_table ows_zskip_steer && delete_table ows_zskip
 }
 
 remove_system_settings() (

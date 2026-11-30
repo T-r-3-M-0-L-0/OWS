@@ -26,16 +26,34 @@ steer_health() {
     return 1
 }
 
-steer_apply_live_spec() {
+steer_load_live_spec() {
     local spec=$1
-    timeout 25 steer ctl apply < "$spec" 2>/dev/null | jq -e '.code==0' >/dev/null || return 1
-    jq -e --slurpfile expected "$spec" '.==$expected[0]' "$OWS_STEER_SPEC" >/dev/null &&
-        steer_health
+    timeout 25 steer ctl apply < "$spec" 2>/dev/null | jq -e '.code==0' >/dev/null ||
+        { echo 'steer не подтвердил применение манифеста.'; return 1; }
+    jq -e --slurpfile expected "$spec" '.==$expected[0]' "$OWS_STEER_SPEC" >/dev/null ||
+        { echo 'Сохранённая конфигурация steer отличается от применяемого манифеста.'; return 1; }
+}
+
+steer_apply_live_spec() {
+    steer_load_live_spec "$1" &&
+        { steer_health || { echo 'Проверка активных выходов steer или DNS не прошла.'; return 1; }; }
+}
+
+steer_restore_live_spec() {
+    local attempt
+    steer_load_live_spec "$1" || return 1
+    for attempt in 1 2 3; do
+        if timeout 4 steer ctl status 2>/dev/null | jq -e '.code==0 and (.stdout|fromjson|type=="object")' >/dev/null &&
+            nft -t list table inet steer >/dev/null 2>&1; then return 0; fi
+        if [ "$attempt" != 3 ]; then sleep 1; fi
+    done
+    echo 'Работа демона или правила файрвола steer после отката не подтверждены.'
+    return 1
 }
 
 steer_commit_live() {
     ows_vpn_commit_file "$OWS_STEER_SPEC" "$1" "$OWS_STEER_LIVE/update.pending" \
-        "$OWS_STEER_LIVE/previous-spec.json" steer_apply_live_spec
+        "$OWS_STEER_LIVE/previous-spec.json" steer_apply_live_spec steer_restore_live_spec
 }
 
 steer_prune_live() (
@@ -179,7 +197,7 @@ steer_restore_file() {
 steer_rollback_takeover() {
     local backup=$OWS_STEER_LIVE/backup
     if ! cmp -s "$backup/spec.json" "$OWS_STEER_SPEC"; then
-        steer_apply_live_spec "$backup/spec.json" || return 1
+        steer_restore_live_spec "$backup/spec.json" || return 1
     fi
     crontab "$backup/crontab" &&
         steer_restore_file "$backup/backend.sh" "$OWS_STEER_ZM" &&
@@ -192,7 +210,7 @@ steer_live_recover() {
     if [ -f "$OWS_STEER_LIVE/takeover.pending" ]; then
         steer_rollback_takeover || return 1
     fi
-    ows_vpn_recover_file "$OWS_STEER_LIVE/update.pending" steer_apply_live_spec
+    ows_vpn_recover_file "$OWS_STEER_LIVE/update.pending" steer_restore_live_spec
 }
 
 steer_takeover() (

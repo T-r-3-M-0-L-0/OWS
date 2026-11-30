@@ -18,6 +18,7 @@ var defaults = {
         group: 'vpn',
         install: true,
         installInTab: true,
+        vpnCompatibility: systemTemplates.vpnCompatibility,
         sourceLabel: _('Релизы')
     },
     netshift: {

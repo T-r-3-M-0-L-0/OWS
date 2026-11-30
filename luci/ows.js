@@ -91,7 +91,8 @@ function statusLabel(result, template) {
             'compare-start':_('Сравнение стратегий'), 'compare-stop':_('Остановка сравнения'),
             'schedule-set':_('Настройка расписания')
         }[parts[1]] || _('Конструктор');
-        return (parts[0] === 'zapret2' ? 'Zapret2' : 'Zapret') + ' · ' + operation + ' · ' + label;
+        var engine = {zapret:'Zapret 1', zapret2:'Zapret2'}[parts[0]] || 'Zapret';
+        return engine + ' · ' + operation + ' · ' + label;
     }
     if (result.kind === 'dns') return _('Проверка DNS') + ' · ' + label;
     if (result.kind === 'install-module') return result.action + ' · ' + _('Установка пакетов') + ' · ' + label;
@@ -383,6 +384,14 @@ return view.extend({
             return ['queued', 'waiting', 'validating', 'applying', 'rolling_back'].includes(phase);
         }
 
+        function showOutputFor(id) {
+            if (id === outputJob) return;
+            outputJob = id;
+            details.open = false;
+            details.hidden = !id;
+            outputText.textContent = '';
+        }
+
         function refresh(force) {
             var now = Date.now();
             if (!force && now < nextRefresh) return;
@@ -403,19 +412,12 @@ return view.extend({
                 if (activePhase(result.phase)) nextRefresh = Date.now() + 3000;
                 phase.textContent = statusLabel(result, moduleTemplates[result.kind]);
                 job.textContent = result.job || '';
-                var nextOutput = result.has_output && result.phase !== 'applying' ? result.job : '';
-                if (nextOutput !== outputJob) {
-                    outputJob = nextOutput;
-                    details.open = false;
-                    details.hidden = !outputJob;
-                    outputText.textContent = '';
-                }
+                showOutputFor(result.has_output && result.phase !== 'applying' ? result.job : '');
             }, function() {
                 if (id !== selectedJob) return;
                 phase.textContent = _('Не удалось получить статус OWS');
                 job.textContent = '';
-                details.hidden = true;
-                outputJob = '';
+                showOutputFor('');
             });
             return Promise.all([primary].concat(other.map(function(key) {
                 return jobStatus(key).then(notify, function() {});
@@ -425,6 +427,9 @@ return view.extend({
         function followJob(id, observer) {
             selectedJob = id;
             if (observer) jobObservers[id] = observer;
+            phase.textContent = labels.queued;
+            job.textContent = id;
+            showOutputFor('');
             refresh(true);
         }
 
@@ -462,7 +467,7 @@ return view.extend({
         var zapret2Start = presetAliases.includes(window.location.hash) ? 'zapret2-presets' :
             Object.keys(zapret2Hashes).find(function(id) { return zapret2Hashes[id] === window.location.hash; });
         var openPresetAfterStatus = zapret2Start === 'zapret2-presets';
-        var versionStart = zapret2Start || window.location.hash === '#ows-tab-zapret2-panel' ? 'zapret2' : 'zapret';
+        var versionStart = classicStart || window.location.hash === '#ows-tab-zapret-panel' ? 'zapret' : 'zapret2';
         var moduleHashes = Object.values(classicHashes).concat(Object.values(zapret2Hashes), presetAliases,
             ['#ows-tab-zapret-group-panel', '#ows-tab-zapret-panel', '#ows-tab-zapret2-panel']);
         var modules;
@@ -587,6 +592,16 @@ return view.extend({
         });
 
         function installButton(entry) {
+            if (entry.id === 'zapret2' || entry.id === 'zapret') {
+                var engine = entry.id === 'zapret2' ? zapret2Module : classicModule;
+                var label = entry.id === 'zapret2' ? 'Zapret2' : 'Zapret 1';
+                return owsUI.button(_('Установить %s').format(label), function() {
+                    if (engine.install(registry.load)) {
+                        entry.open();
+                        modules.select(entry.tab);
+                    }
+                });
+            }
             var button = E('button', {class:'cbi-button',type:'button'},
                 entry.needs_interface ? _('Установить интерфейс LuCI') : _('Установить'));
             button.disabled = !!installing[entry.id];

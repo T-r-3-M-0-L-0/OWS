@@ -24,7 +24,9 @@ return baseclass.extend({
         var currentLayout = '';
         var prefix = 'vpn-' + entry.id + '-';
         var sectionTabs, pendingSection;
-        var configEditor = editor.init(entry, follow, {outputs:outputs, routes:routes, listActions:listActions});
+        var compatibility = template.vpnCompatibility && template.vpnCompatibility(follow);
+        var configEditor = editor.init(entry, follow, {outputs:outputs, routes:routes, listActions:listActions,
+            compatibility:compatibility});
         var notice = E('p', { 'aria-live': 'polite' });
         var log = E('pre', { hidden: '', class: 'ows-job-output' });
         var refresh = E('button', { type: 'button', class: 'cbi-button' }, _('Обновить'));
@@ -472,7 +474,10 @@ return baseclass.extend({
             return info(entry.id).then(function(data) {
                 if (data.error) notice.textContent = data.error;
                 else if (data.schema !== 1) notice.textContent = _('Версия шаблона VPN не поддерживается');
-                else render(data);
+                else {
+                    render(data);
+                    if (compatibility && sectionTabs.selectedId() === prefix + 'connections') compatibility.activate();
+                }
             }, function() {
                 notice.textContent = _('Не удалось прочитать состояние VPN');
             }).finally(function() { refresh.disabled = false; });
